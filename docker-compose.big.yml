@@ -1,0 +1,211 @@
+services:
+
+  # ------------------------------------------------------------
+  # PostgreSQL (مشترک برای LMS و Airflow)
+  # ------------------------------------------------------------
+  postgres:
+    image: postgres:18
+    container_name: lms-postgres
+    environment:
+      POSTGRES_DB: lmsdb
+      POSTGRES_USER: lmsuser
+      POSTGRES_PASSWORD: lmspass
+      POSTGRES_MULTIPLE_DATABASES: "airflow"
+    volumes:
+      # دیتای هر دو دیتابیس (lmsdb و airflow) روی همین ولوم
+      - pgdata:/var/lib/postgresql
+      # اسکریپت ساخت دیتابیس airflow
+      - ./init-multi-db.sh:/docker-entrypoint-initdb.d/init-multi-db.sh
+    ports:
+      - "5432:5432"
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lmsuser"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ------------------------------------------------------------
+  # Zookeeper
+  # ------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    healthcheck:
+      test: ["CMD", "echo", "ruok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ------------------------------------------------------------
+  # Kafka Broker
+  # ------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    healthcheck:
+      test: ["CMD-SHELL", "echo 'test' | nc kafka 9092 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ------------------------------------------------------------
+  # Debezium Kafka Connect
+  # ------------------------------------------------------------
+  connect:
+    image: debezium/connect:2.5
+    container_name: debezium-connect
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: 1
+      CONFIG_STORAGE_TOPIC: my_connect_configs
+      OFFSET_STORAGE_TOPIC: my_connect_offsets
+      STATUS_STORAGE_TOPIC: my_connect_statuses
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+    ports:
+      - "8083:8083"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/connectors"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ------------------------------------------------------------
+  # ClickHouse
+  # ------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:23.9
+    container_name: clickhouse
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - ch_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8123/ping"]
+      interval: 8s
+      timeout: 5s
+      retries: 10
+
+  # ------------------------------------------------------------
+  # Kafka -> ClickHouse Consumer
+  # ------------------------------------------------------------
+  kafka-to-clickhouse:
+    build:
+      context: .
+      dockerfile: Dockerfile.kafka_consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_started   # فقط روشن بودن کافی است، نه health
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: 9000
+
+  # ------------------------------------------------------------
+  # Superset
+  # ------------------------------------------------------------
+  superset:
+    build:
+      context: .
+      dockerfile: Dockerfile.superset
+    container_name: superset
+    environment:
+      SUPERSET_LOAD_EXAMPLES: "no"
+      SUPERSET_SECRET_KEY: supersetsecret
+    ports:
+      - "8088:8088"
+    restart: unless-stopped
+    depends_on:
+      - clickhouse
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ------------------------------------------------------------
+  # Airflow Webserver (با LocalExecutor روی Postgres مشترک)
+  # ------------------------------------------------------------
+#  airflow:
+ #   image: apache/airflow:2.6.3
+  #  container_name: airflow
+#    depends_on:
+#      postgres:
+#        condition: service_healthy
+#    environment:
+#      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+#      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+#      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://lmsuser:lmspass@postgres:5432/airflow
+#      AIRFLOW__CORE__FERNET_KEY: "DONT_FORGET_TO_SET_A_RANDOM_KEY"
+#    volumes:
+#      - ./dags:/opt/airflow/dags
+#      - ./logs:/opt/airflow/logs
+#      - ./data:/opt/airflow/data
+#    command: >
+#      bash -c "
+#        airflow db init &&
+#        airflow users create --username admin --password admin --firstname a --lastname a --role Admin --email admin@example.com || true ;
+#        exec airflow webserver
+#      "
+#    ports:
+#      - "8080:8080"
+#    healthcheck:
+#      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+#      interval: 10s
+#      timeout: 5s
+#      retries: 10
+
+  # ------------------------------------------------------------
+  # Airflow Scheduler
+  # ------------------------------------------------------------
+#  airflow-scheduler:
+#    image: apache/airflow:2.6.3
+#    container_name: airflow-scheduler
+#    depends_on:
+#      airflow:
+#        condition: service_healthy
+#    environment:
+#      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+#      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+#      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://lmsuser:lmspass@postgres:5432/airflow
+#      AIRFLOW__CORE__FERNET_KEY: "DONT_FORGET_TO_SET_A_RANDOM_KEY"
+#    volumes:
+#      - ./dags:/opt/airflow/dags
+#      - ./logs:/opt/airflow/logs
+#      - ./data:/opt/airflow/data
+#    command: >
+#      bash -c "
+#        airflow db check || airflow db init ;
+#        exec airflow scheduler
+#      "
+
+volumes:
+  pgdata:
+  ch_data:

@@ -1,0 +1,23 @@
+{
+  "name": "postgres-lms-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+
+    "database.hostname": "lms-postgres",
+    "database.port": "5432",
+    "database.user": "lmsuser",
+    "database.password": "lmspass",
+    "database.dbname": "lmsdb",
+
+    "topic.prefix": "lms",
+
+    "schema.include.list": "lms",
+    "table.include.list": "lms.students",
+
+    "tombstones.on.delete": "false",
+
+    "plugin.name": "pgoutput",
+    "slot.name": "debezium_slot_lms"
+  }
+}
